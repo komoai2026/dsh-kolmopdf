@@ -11,6 +11,11 @@ import { ledgerPath, recordTask, updateTaskStatus, type TaskOperation } from "./
 import { extractZip, extensionForKind, isZipFile, MAX_FILE_BYTES, MAX_PAGES, moveFile, readFileSize, readPageCount, sniffFile } from "./files.js";
 import { pollUntilComplete } from "./polling.js";
 
+const uploadIdParameter = {
+  type: "string" as const,
+  description: "UUID from an interrupted submission. Reuse only with the same key, file and options. Omit for a new job.",
+};
+
 const jsonOutput = {
   schema: { type: "json" as const },
   render: (_args: unknown, value: unknown) => [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
@@ -104,6 +109,12 @@ async function trackTask(operation: TaskOperation, filePath: string, submission:
     await wait();
     await bestEffortLedger(() => updateTaskStatus(ledgerPath(), submission.task_id, { status: "succeeded", updated_at: Date.now() }));
   } catch (error) {
+    if (error instanceof KolmoPdfError && ["client_aborted", "client_polling_timeout", "client_network_error"].includes(error.code)) {
+      throw new KolmoPdfError(error.code, {
+        message: `Stopped waiting for task_id=${submission.task_id}.`,
+        remediation: "Check kolmopdf_get_task_status instead of resubmitting.", cause: error,
+      });
+    }
     await bestEffortLedger(() => updateTaskStatus(ledgerPath(), submission.task_id, { status: "failed", error: error instanceof Error ? error.message : String(error), updated_at: Date.now() }));
     throw error;
   }
@@ -118,12 +129,13 @@ export function registerKolmoPdfTools(ctx: Context, source: () => Config): void 
       table_mode: { type: "string", enum: ["markdown", "image"] },
       formula_format: { type: "string", enum: ["dollar", "bracket"] },
       enable_translation: { type: "boolean" },
-      target_language: { type: "string", enum: ["zh", "en", "ja", "ko", "fr", "de", "es", "ru"] },
+      target_language: { type: "string", enum: ["zh", "en", "ja", "ko", "fr", "de", "es", "ru", "pt"] },
       output_options: { type: "array", items: { type: "string", enum: ["original", "translated", "bilingual"] } },
       images_as_url: { type: "boolean" },
       skip_rotation_detection: { type: "boolean" },
       enable_cross_page_merge: { type: "boolean" },
       enrichment: { type: "string", description: "Comma-separated sidecars such as outline,summary; use none to disable." },
+      upload_id: uploadIdParameter,
       output_subdir: { type: "string", description: "Relative directory under the configured output directory." },
     },
     output: jsonOutput,
@@ -178,6 +190,7 @@ export function registerKolmoPdfTools(ctx: Context, source: () => Config): void 
       layout_modes: { type: "array", items: { type: "string", enum: ["translated_only", "side_by_side"] } },
       enable_image_translation: { type: "boolean" },
       enable_table_translation: { type: "boolean" },
+      upload_id: uploadIdParameter,
       output_subdir: { type: "string" },
     },
     output: jsonOutput,
@@ -189,6 +202,7 @@ export function registerKolmoPdfTools(ctx: Context, source: () => Config): void 
       const data = await readFile(filePath);
       const pages = await validatePdf(data, filePath, "translate_pdf_file_too_large", "translate_pdf_page_limit_exceeded");
       const submission = await client.translate(filePath, {
+        upload_id: input.upload_id,
         source_language: input.source_language ?? "en",
         target_language: input.target_language ?? "zh",
         layout_modes: input.layout_modes ?? ["translated_only"],
@@ -226,6 +240,7 @@ export function registerKolmoPdfTools(ctx: Context, source: () => Config): void 
     parameters: {
       file_path: { type: "string", required: true },
       target_format: { type: "string", enum: ["word", "docx", "html", "pdf", "latex", "tex"] },
+      upload_id: uploadIdParameter,
       output_subdir: { type: "string" },
     },
     output: jsonOutput,
@@ -239,7 +254,7 @@ export function registerKolmoPdfTools(ctx: Context, source: () => Config): void 
       const requested = String(input.target_format ?? "word");
       const apiFormat = requested === "docx" ? "word" : requested === "tex" ? "latex" : requested;
       const outputFormat = apiFormat === "word" ? "docx" : apiFormat === "latex" ? "tex" : apiFormat;
-      const submission = await client.convert(filePath, apiFormat, exec.signal);
+      const submission = await client.convert(filePath, apiFormat, exec.signal, input.upload_id as string | undefined);
       await trackTask("convert", filePath, submission, () => waitForTask(client, submission.task_id, config, exec));
       const root = await outputRoot(config, submission.task_id, input.output_subdir as string | undefined, exec.signal);
       const temporary = resolve(root, "download.bin");

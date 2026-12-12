@@ -4,6 +4,12 @@ All notable changes to `@kolmopdf/dsh-kolmopdf` are documented here.
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-13
+
+- Resume PDF parsing, layout translation and Markdown conversion uploads over 2 MiB using `upload_id`. Confirmed chunks are checked against the local file and skipped.
+- Use Bearer authentication and report the upload ID if submission is interrupted.
+- Include Portuguese in the parse-and-translate language options.
+
 ## [1.1.1] - 2026-11-13
 
 ### Fixed

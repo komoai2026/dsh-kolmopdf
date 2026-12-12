@@ -26,6 +26,14 @@ Official **KolmoPDF** plugin for [DeepSeek Harness](https://github.com/deepseek-
 | `kolmopdf_check_balance` | Query current credit balance for the configured API key |
 | `kolmopdf_get_task_status` | Inspect an existing KolmoPDF task by `task_id` |
 
+### Resume an upload
+
+Parsing, layout translation and Markdown conversion use resumable chunks for files over 2 MiB. Smaller files use a single multipart request.
+
+- If submission was interrupted, repeat the same tool call with the reported `upload_id`, original API key, file and options. The plugin checks saved chunks against the local file and sends only missing chunks. Unsubmitted files expire after 24 hours.
+- If you have a `task_id`, call `kolmopdf_get_task_status` instead of submitting again.
+- Omit `upload_id` for a new job. Uploading chunks does not spend credits.
+
 ### Built-in Web GUI Integration
 
 - Dedicated **Settings → KolmoPDF** page with secure API key management (stored in `$DSH_HOME/.credentials.yaml` under `KOLMOPDF_API_KEY`; never exposed in settings describe payloads).

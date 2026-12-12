@@ -1,6 +1,6 @@
 {
   "name": "@kolmopdf/dsh-kolmopdf",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "Official KolmoPDF plugin for DeepSeek Harness: high-fidelity PDF to Markdown/OCR (formulas & tables), layout-preserving PDF translation, and Markdown export to DOCX, PDF, HTML, and LaTeX.",
   "author": "KolmoPDF <support@kolmopdf.com>",
   "icon": "./assets/icon.png",

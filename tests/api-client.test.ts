@@ -7,9 +7,9 @@ const client = () => new KolmoPdfClient({ apiKey: "sk-secret", baseUrl: "https:/
 afterEach(() => vi.unstubAllGlobals());
 
 describe("KolmoPdfClient", () => {
-  it("sends both supported authentication headers", async () => {
+  it("sends the key only in the Bearer header", async () => {
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
-      expect(new Headers(init?.headers).get("X-API-Key")).toBe("sk-secret");
+      expect(new Headers(init?.headers).has("X-API-Key")).toBe(false);
       expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer sk-secret");
       return new Response(JSON.stringify({ success: true, points: 42, api_key: "masked" }), { status: 200 });
     });

@@ -26,6 +26,14 @@
 | `kolmopdf_check_balance` | 查询当前 API Key 对应的积分余额 |
 | `kolmopdf_get_task_status` | 根据 `task_id` 查询任务状态与结果元数据 |
 
+### 上传中断后继续
+
+PDF 解析、保留排版翻译和 Markdown 转换都支持续传。文件超过 2 MiB 时分块上传，较小的文件一次发送。
+
+- 尚未收到任务 ID：用同一个工具、API Key、原文件和参数再次调用，传入中断提示中的 `upload_id`。插件比对已保存分块的内容，只补传缺失的块。未提交文件保留 24 小时。
+- 已收到 `task_id`：用 `kolmopdf_get_task_status` 查询原任务，无需重新提交。
+- 新任务省略 `upload_id`。分块上传本身不扣积分。
+
 ### 内置 Web GUI 集成
 
 - 独立 **Settings → KolmoPDF** 设置页：安全保存/清除 API Key（写入 `$DSH_HOME/.credentials.yaml` 的 `KOLMOPDF_API_KEY`，不会明文出现在设置 describe 响应中）。

@@ -1,7 +1,6 @@
-import { createWriteStream } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { createWriteStream, openAsBlob } from "node:fs";
 import { basename } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { apiError, KolmoPdfError } from "./errors.js";
 
 export interface ClientOptions {
@@ -60,22 +59,35 @@ function normalizeStatus(value: unknown): string {
   return status;
 }
 
+const MULTIPART_LIMIT = 2 * 1024 * 1024;
+type JobOperation = "parse" | "translate-pdf" | "convert";
+
+function uploadFields(options: Record<string, unknown>, names: Record<string, string>): Record<string, string> {
+  const fields: Record<string, string> = {};
+  for (const [key, field] of Object.entries(names)) {
+    const value = options[key];
+    if (value !== undefined) fields[field] = Array.isArray(value) ? value.join(",") : String(value);
+  }
+  return fields;
+}
+
 export class KolmoPdfClient {
   constructor(private readonly options: ClientOptions) {}
 
   private headers(): Record<string, string> {
-    return { "X-API-Key": this.options.apiKey, Authorization: `Bearer ${this.options.apiKey}` };
+    return { Authorization: `Bearer ${this.options.apiKey}` };
   }
 
   private async json(url: string, init: RequestInit): Promise<Record<string, unknown>> {
     let response: Response;
+    let text: string;
     try {
-      response = await fetch(url, init);
+      response = await fetch(url, { redirect: "error", ...init });
+      text = await response.text();
     } catch (error) {
-      if (init.signal?.aborted === true) throw new KolmoPdfError("client_aborted", { cause: error });
-      throw new KolmoPdfError("api_task_error", { message: error instanceof Error ? error.message : String(error), cause: error });
+      if (init.signal?.aborted && init.signal.reason?.name !== "TimeoutError") throw new KolmoPdfError("client_aborted", { cause: error });
+      throw new KolmoPdfError("client_network_error", { message: "KolmoPDF request interrupted.", httpStatus: null, cause: error });
     }
-    const text = await response.text();
     let body: Record<string, unknown> = {};
     if (text.length > 0) {
       try { body = JSON.parse(text) as Record<string, unknown>; }
@@ -85,11 +97,85 @@ export class KolmoPdfClient {
     return body;
   }
 
-  private async uploadForm(filePath: string): Promise<FormData> {
-    const bytes = await readFile(filePath);
-    const form = new FormData();
-    form.append("file", new Blob([new Uint8Array(bytes)]), basename(filePath));
-    return form;
+  private async upload(
+    operation: JobOperation, filePath: string, options: Record<string, string>,
+    requestedId: unknown, signal?: AbortSignal,
+  ): Promise<SubmitResult> {
+    if (signal?.aborted) throw new KolmoPdfError("client_aborted");
+    const id = requestedId === undefined ? randomUUID() : requestedId;
+    if (typeof id !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) {
+      throw new KolmoPdfError("invalid_upload_id", { message: "upload_id must be a UUID.", remediation: "" });
+    }
+    const uploadId = id.toLowerCase();
+    const file = await openAsBlob(filePath);
+    const fileName = basename(filePath);
+    const base = `${this.options.baseUrl}/api/intake/v1/jobs/uploads`;
+    const send = (url: string, method: string, body?: BodyInit, headers: Record<string, string> = {}) => {
+      if (signal?.aborted) throw new KolmoPdfError("client_aborted");
+      return this.json(url, {
+        method, headers: { ...this.headers(), ...headers }, body: body ?? null,
+        signal: timeoutSignal(signal, this.options.uploadTimeoutMs),
+      });
+    };
+    const multipart = async () => {
+      const form = new FormData();
+      form.append("file", file, fileName);
+      for (const [key, value] of Object.entries(options)) form.append(key, value);
+      return this.submit(await send(`${this.options.baseUrl}/api/v1/jobs/${operation}`, "POST", form, { "Idempotency-Key": uploadId }));
+    };
+
+    try {
+      if (file.size <= MULTIPART_LIMIT) return await multipart();
+      let state: Record<string, unknown>;
+      try {
+        state = await send(base, "POST", JSON.stringify({ uploadId, fileName, fileSize: file.size, operation, options }),
+          { "Content-Type": "application/json" });
+      } catch (error) {
+        // Never switch submission protocols when resuming a possibly accepted job.
+        if (requestedId === undefined && error instanceof KolmoPdfError && (error.httpStatus === 404 || error.httpStatus === 405)) {
+          return await multipart();
+        }
+        throw error;
+      }
+      const { chunkSize, chunks } = state;
+      if (state.uploadId !== uploadId || typeof chunkSize !== "number" || !Number.isSafeInteger(chunkSize) || chunkSize < 1 || !Array.isArray(chunks)) {
+        throw new KolmoPdfError("api_task_error", { message: "Invalid KolmoPDF upload session." });
+      }
+      const count = Math.ceil(file.size / chunkSize);
+      const confirmed = new Set<number>();
+      for (const { idx, size, sha256 } of chunks) {
+        if (signal?.aborted) throw new KolmoPdfError("client_aborted");
+        const part = file.slice(idx * chunkSize, (idx + 1) * chunkSize);
+        if (!Number.isSafeInteger(idx) || idx < 0 || idx >= count || part.size !== size ||
+            createHash("sha256").update(new Uint8Array(await part.arrayBuffer())).digest("hex") !== sha256) {
+          throw new KolmoPdfError("upload_conflict", { httpStatus: 409, message: "File differs from the confirmed upload.", remediation: "Resume with the original file." });
+        }
+        confirmed.add(idx);
+      }
+      const session = `${base}/${uploadId}`;
+      // A chunk and a commit are both idempotent within the same session.
+      const transfer = async (path: string, part?: Blob) => {
+        const request = () => send(`${session}/${path}`, part ? "PUT" : "POST", part);
+        try { return await request(); }
+        catch (error) {
+          if (signal?.aborted || !(error instanceof KolmoPdfError) ||
+              (error.code !== "client_network_error" && ![408, 502, 503, 504].includes(error.httpStatus ?? 0))) throw error;
+          return request();
+        }
+      };
+      for (let i = 0; i < count; i++) {
+        if (confirmed.has(i)) continue;
+        await transfer(`chunks/${i}`, file.slice(i * chunkSize, (i + 1) * chunkSize));
+      }
+      return this.submit(await transfer("commit"));
+    } catch (error) {
+      if (!(error instanceof KolmoPdfError) || (error.httpStatus !== null && error.httpStatus < 500 && error.httpStatus !== 408)) throw error;
+      throw new KolmoPdfError(error.code, {
+        message: signal?.aborted ? "Upload cancelled." : "Submission not confirmed.",
+        remediation: `To resume, use upload_id=${uploadId} with the same key, file and options.`,
+        httpStatus: error.httpStatus, cause: error,
+      });
+    }
   }
 
   private submit(body: Record<string, unknown>): SubmitResult {
@@ -106,45 +192,22 @@ export class KolmoPdfClient {
   }
 
   async parse(filePath: string, options: Record<string, unknown>, signal?: AbortSignal): Promise<SubmitResult> {
-    const form = await this.uploadForm(filePath);
-    const names: Record<string, string> = {
+    return this.upload("parse", filePath, uploadFields(options, {
       table_mode: "table_mode", formula_format: "formula_format", enable_translation: "enable_translation",
       target_language: "target_language", output_options: "output_options", images_as_url: "images_as_url",
       skip_rotation_detection: "skip_rotation_detection", enable_cross_page_merge: "enable_cross_page_merge", enrichment: "enrichment",
-    };
-    for (const [source, destination] of Object.entries(names)) {
-      const value = options[source];
-      if (value !== undefined) form.append(destination, Array.isArray(value) ? value.join(",") : String(value));
-    }
-    return this.submit(await this.json(`${this.options.baseUrl}/api/v1/jobs/parse`, {
-      method: "POST", headers: { ...this.headers(), "Idempotency-Key": randomUUID() }, body: form,
-      signal: timeoutSignal(signal, this.options.uploadTimeoutMs),
-    }));
+    }), options.upload_id, signal);
   }
 
   async translate(filePath: string, options: Record<string, unknown>, signal?: AbortSignal): Promise<SubmitResult> {
-    const form = await this.uploadForm(filePath);
-    const names: Record<string, string> = {
+    return this.upload("translate-pdf", filePath, uploadFields(options, {
       source_language: "sourceLanguage", target_language: "targetLanguage", layout_modes: "layoutModes",
       enable_image_translation: "enableImageTranslation", enable_table_translation: "enableTableTranslation",
-    };
-    for (const [source, destination] of Object.entries(names)) {
-      const value = options[source];
-      if (value !== undefined) form.append(destination, Array.isArray(value) ? value.join(",") : String(value));
-    }
-    return this.submit(await this.json(`${this.options.baseUrl}/api/v1/jobs/translate-pdf`, {
-      method: "POST", headers: { ...this.headers(), "Idempotency-Key": randomUUID() }, body: form,
-      signal: timeoutSignal(signal, this.options.uploadTimeoutMs),
-    }));
+    }), options.upload_id, signal);
   }
 
-  async convert(filePath: string, targetFormat: string, signal?: AbortSignal): Promise<SubmitResult> {
-    const form = await this.uploadForm(filePath);
-    form.append("targetFormat", targetFormat);
-    return this.submit(await this.json(`${this.options.baseUrl}/api/v1/jobs/convert`, {
-      method: "POST", headers: { ...this.headers(), "Idempotency-Key": randomUUID() }, body: form,
-      signal: timeoutSignal(signal, this.options.uploadTimeoutMs),
-    }));
+  async convert(filePath: string, targetFormat: string, signal?: AbortSignal, uploadId?: string): Promise<SubmitResult> {
+    return this.upload("convert", filePath, { targetFormat }, uploadId, signal);
   }
 
   async getStatus(taskId: string, signal?: AbortSignal): Promise<StatusResult> {

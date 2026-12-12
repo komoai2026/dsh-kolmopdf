@@ -56,7 +56,7 @@ export class KolmoPdfError extends Error {
 
 export function apiError(body: Record<string, unknown>, status: number): KolmoPdfError {
   const nested = typeof body.error === "object" && body.error !== null ? body.error as Record<string, unknown> : undefined;
-  const code = String(body.error_code ?? nested?.code ?? (status === 401 ? "invalid_api_key" : "api_task_error"));
+  const code = String(body.error_code ?? body.code ?? nested?.code ?? (status === 401 ? "invalid_api_key" : "api_task_error"));
   const message = typeof body.message === "string" ? body.message : typeof nested?.message === "string" ? nested.message : undefined;
   return new KolmoPdfError(code, {
     ...(message === undefined ? {} : { message }),

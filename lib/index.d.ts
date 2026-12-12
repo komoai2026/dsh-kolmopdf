@@ -75,11 +75,11 @@ declare class KolmoPdfClient {
     constructor(options: ClientOptions);
     private headers;
     private json;
-    private uploadForm;
+    private upload;
     private submit;
     parse(filePath: string, options: Record<string, unknown>, signal?: AbortSignal): Promise<SubmitResult>;
     translate(filePath: string, options: Record<string, unknown>, signal?: AbortSignal): Promise<SubmitResult>;
-    convert(filePath: string, targetFormat: string, signal?: AbortSignal): Promise<SubmitResult>;
+    convert(filePath: string, targetFormat: string, signal?: AbortSignal, uploadId?: string): Promise<SubmitResult>;
     getStatus(taskId: string, signal?: AbortSignal): Promise<StatusResult>;
     openEvents(taskId: string, signal?: AbortSignal): Promise<Response>;
     download(taskId: string, destination: string, signal?: AbortSignal): Promise<{
